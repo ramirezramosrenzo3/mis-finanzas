@@ -1,7 +1,7 @@
 'use strict';
 // Service worker: guarda el código de la app para que abra sin internet.
 // Nunca toca tus datos (viven en IndexedDB del navegador).
-const CACHE = 'finanzas-v1';
+const CACHE = 'finanzas-v2';
 const SHELL = [
   './',
   'index.html',
@@ -14,7 +14,7 @@ const SHELL = [
 ];
 
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(CACHE).then((c) => Promise.all(SHELL.map((u) => c.add(new Request(u, { cache: 'reload' }))))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (e) => {
@@ -32,7 +32,7 @@ self.addEventListener('fetch', (e) => {
   if (url.origin !== location.origin) return;
   // Red primero para el código (así recibes las actualizaciones), caché si no hay internet.
   e.respondWith(
-    fetch(req)
+    fetch(req, { cache: 'no-cache' })
       .then((res) => {
         if (res && res.ok) {
           const copy = res.clone();
