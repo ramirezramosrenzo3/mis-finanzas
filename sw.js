@@ -1,7 +1,9 @@
 'use strict';
-// Service worker: guarda el código de la app para que abra sin internet.
+// Service worker: guarda el código de la app para que abra al instante y sin internet.
 // Nunca toca tus datos (viven en IndexedDB del navegador).
-const CACHE = 'finanzas-v2';
+// IMPORTANTE: al publicar cualquier cambio hay que subir VERSION aquí, APP_VERSION en app.js y los ?v= de index.html.
+const VERSION = '3.0';
+const CACHE = 'finanzas-v' + VERSION;
 const SHELL = [
   './',
   'index.html',
@@ -13,35 +15,27 @@ const SHELL = [
   'icons/apple-touch-icon.png'
 ];
 
+// La versión nueva se descarga completa o no se instala: nunca se mezclan archivos de dos versiones.
 self.addEventListener('install', (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => Promise.all(SHELL.map((u) => c.add(new Request(u, { cache: 'reload' }))))).then(() => self.skipWaiting()));
+  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL.map((u) => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
 });
 
 self.addEventListener('activate', (e) => {
   e.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('finanzas-') && k !== CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
   );
 });
 
+self.addEventListener('message', (e) => { if (e.data === 'version' && e.ports[0]) e.ports[0].postMessage(VERSION); });
+
 self.addEventListener('fetch', (e) => {
   const req = e.request;
-  if (req.method !== 'GET') return;
-  const url = new URL(req.url);
-  if (url.origin !== location.origin) return;
-  // Red primero para el código (así recibes las actualizaciones), caché si no hay internet.
+  if (req.method !== 'GET' || new URL(req.url).origin !== location.origin) return;
   e.respondWith(
-    fetch(req, { cache: 'no-cache' })
-      .then((res) => {
-        if (res && res.ok) {
-          const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put(req, copy));
-        }
-        return res;
-      })
-      .catch(() =>
-        caches.match(req).then((hit) => hit || (req.mode === 'navigate' ? caches.match('index.html') : undefined))
-      )
+    caches.open(CACHE)
+      .then((c) => c.match(req.mode === 'navigate' ? 'index.html' : req, { ignoreSearch: true }))
+      .then((hit) => hit || fetch(req))
   );
 });

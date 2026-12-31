@@ -2,6 +2,8 @@
 (() => {
 'use strict';
 
+const APP_VERSION = '3.0'; // al publicar cambios: subir también VERSION en sw.js
+
 /* ───────────── utilidades ───────────── */
 const $ = (s, r = document) => r.querySelector(s);
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -94,62 +96,98 @@ function defaults() {
 }
 
 /* ───────────── almacenamiento ───────────── */
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+const clone = (x) => JSON.parse(JSON.stringify(x));
 const Store = {
-  mode: 'idb', db: null, failed: false,
+  mode: 'idb', db: null, failed: false, queue: Promise.resolve(), savedAt: null,
   _open() {
     return new Promise((res, rej) => {
       if (!window.indexedDB) return rej(new Error('sin IndexedDB'));
+      const timer = setTimeout(() => rej(new Error('sin respuesta')), 3000);
       const r = indexedDB.open('finanzas-personales', 1);
       r.onupgradeneeded = () => r.result.createObjectStore('kv');
-      r.onsuccess = () => res(r.result);
-      r.onerror = () => rej(r.error);
-      r.onblocked = () => rej(new Error('bloqueado'));
+      r.onsuccess = () => { clearTimeout(timer); const db = r.result; db.onclose = () => { this.db = null; }; res(db); };
+      r.onerror = () => { clearTimeout(timer); rej(r.error); };
     });
   },
+  // Ejecuta una transacción. iOS a veces corta la conexión en segundo plano: se reabre y se reintenta.
+  async _tx(mode, fn) {
+    let err;
+    for (let i = 0; i < 3; i++) {
+      try {
+        if (!this.db) this.db = await this._open();
+        return await new Promise((res, rej) => {
+          const tx = this.db.transaction('kv', mode);
+          const out = fn(tx.objectStore('kv'));
+          tx.oncomplete = () => res(out && 'result' in out ? out.result : undefined);
+          tx.onerror = tx.onabort = () => rej(tx.error || new Error('transacción cancelada'));
+        });
+      } catch (e) { err = e; this.db = null; await wait(150 * (i + 1)); }
+    }
+    throw err;
+  },
+  get(key) { return this._tx('readonly', (os) => os.get(key)); },
+  keys() { return this._tx('readonly', (os) => os.getAllKeys()); },
+  // Devuelve null solo si de verdad no hay datos. Si no se pudieron leer, lanza un error y no se escribe nada.
   async load() {
     try {
-      this.db = await this._open();
-      return await new Promise((res, rej) => {
-        const q = this.db.transaction('kv').objectStore('kv').get('state');
-        q.onsuccess = () => res(q.result || null);
-        q.onerror = () => rej(q.error);
-      });
+      const st = await this.get('state');
+      const meta = await this.get('meta');
+      this.savedAt = (meta && meta.savedAt) || null;
+      return st || null;
     } catch (e) {
-      try { this.mode = 'ls'; const s = localStorage.getItem('finanzas-state'); return s ? JSON.parse(s) : null; }
-      catch (_) { this.mode = 'mem'; return null; }
+      let s = null;
+      try { s = localStorage.getItem('finanzas-state'); } catch (_) { /* sin localStorage */ }
+      if (s || !window.indexedDB) { this.mode = 'ls'; return s ? JSON.parse(s) : null; }
+      throw e;
     }
   },
-  // Copia de seguridad interna: se escribe una sola vez por nombre y nunca se sobrescribe.
+  // Copia interna que se escribe una sola vez por nombre y nunca se sobrescribe.
   async backupOnce(name, state) {
-    if (this.mode !== 'idb' || !this.db) return false;
+    if (this.mode !== 'idb') return false;
+    const snap = clone(state);
     try {
-      return await new Promise((res) => {
-        const tx = this.db.transaction('kv', 'readwrite'), os = tx.objectStore('kv');
-        const g = os.get(name);
-        g.onsuccess = () => { if (g.result == null) os.put(JSON.parse(JSON.stringify(state)), name); };
-        tx.oncomplete = () => res(true);
-        tx.onerror = tx.onabort = () => res(false);
-      });
+      await this._tx('readwrite', (os) => { const g = os.get(name); g.onsuccess = () => { if (g.result == null) os.put(snap, name); }; });
+      return true;
     } catch (e) { return false; }
   },
+  async putCopy(name, state) {
+    if (this.mode !== 'idb') return false;
+    const snap = clone(state);
+    try { await this._tx('readwrite', (os) => { os.put(snap, name); }); return true; } catch (e) { return false; }
+  },
+  // Una copia por día de uso; se conservan las 7 más recientes.
+  async dailyCopy(state) {
+    if (this.mode !== 'idb' || !state.movements.length) return;
+    await this.backupOnce('dia-' + today(), state);
+    try {
+      const old = (await this.keys()).filter((k) => /^dia-/.test(k)).sort().slice(0, -7);
+      if (old.length) await this._tx('readwrite', (os) => { old.forEach((k) => os.delete(k)); });
+    } catch (e) { /* limpiar copias viejas no es crítico */ }
+  },
+  async copies() {
+    if (this.mode !== 'idb') return [];
+    try {
+      const out = [];
+      for (const k of await this.keys()) {
+        if (!/^(dia-|backup-v|antes-)/.test(k)) continue;
+        const st = await this.get(k);
+        if (st && Array.isArray(st.movements)) out.push({ key: k, n: st.movements.length });
+      }
+      return out.sort((a, b) => (/^dia-/.test(b.key) - /^dia-/.test(a.key)) || (a.key < b.key ? 1 : -1));
+    } catch (e) { return []; }
+  },
   save(state) {
-    const snap = JSON.parse(JSON.stringify(state));
-    if (this.mode === 'idb') {
-      return new Promise((res) => {
-        try {
-          const tx = this.db.transaction('kv', 'readwrite');
-          tx.objectStore('kv').put(snap, 'state');
-          tx.oncomplete = () => { this.failed = false; res(true); };
-          tx.onerror = tx.onabort = () => { this.failed = true; res(false); };
-        } catch (e) { this.failed = true; res(false); }
-      });
-    }
-    if (this.mode === 'ls') {
-      try { localStorage.setItem('finanzas-state', JSON.stringify(snap)); this.failed = false; return Promise.resolve(true); }
-      catch (e) { this.failed = true; return Promise.resolve(false); }
-    }
-    this.failed = true;
-    return Promise.resolve(false);
+    const snap = clone(state), now = Date.now();
+    this.queue = this.queue.then(async () => {
+      try {
+        if (this.mode === 'idb') await this._tx('readwrite', (os) => { os.put(snap, 'state'); os.put({ savedAt: now }, 'meta'); });
+        else localStorage.setItem('finanzas-state', JSON.stringify(snap));
+        this.failed = false; this.savedAt = now;
+        return true;
+      } catch (e) { this.failed = true; return false; }
+    });
+    return this.queue;
   }
 };
 
@@ -246,22 +284,34 @@ const ICON = {
   plus: '<path d="M12 5v14M5 12h14"/>',
   x: '<path d="M6 6l12 12M18 6 6 18"/>',
   back: '<path d="M9 5h10a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1H9l-6-7z"/><path d="m12.5 9.5 5 5M17.5 9.5l-5 5"/>',
-  chev: '<path d="M9 5l7 7-7 7"/>'
+  chev: '<path d="M9 5l7 7-7 7"/>',
+  gear: '<path d="M4 7h9M17 7h3M4 17h3M11 17h9"/><circle cx="15" cy="7" r="2"/><circle cx="9" cy="17" r="2"/>',
+  trash: '<path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l.8 12.5h9.4L17.5 7M10 11v5M14 11v5"/>',
+  copy: '<rect x="8.5" y="8.5" width="11" height="11" rx="2.5"/><path d="M15.5 5.5v-.5a1.500 1.500 0 0 0-1.500-1.500H6A2.500 2.500 0 0 0 3.500 6v8A1.500 1.500 0 0 0 5 15.500h.5"/>',
+  save: '<path d="M12 15V3.500M7.500 8 12 3.500 16.500 8M5 13v5.500A1.500 1.500 0 0 0 6.500 20h11a1.500 1.500 0 0 0 1.500-1.500V13"/>',
+  undo: '<path d="M4.500 9.500h10a5 5 0 0 1 0 10H9M4.500 9.500 9 5M4.500 9.500 9 14"/>',
+  swap: '<path d="M4 8.500h14L14.500 5M20 15.500H6L9.500 19"/>',
+  sync: '<path d="M19.500 12a7.500 7.500 0 1 1-2.200-5.300L19.500 9M19.500 4v5h-5"/>',
+  check: '<path d="m5 12.500 4.500 4.500L19 7.500"/>'
 };
 const svg = (name, size = 22, sw = 1.8) => `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${sw}" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICON[name]}</svg>`;
 
-const TABS = [['home', 'Inicio', 'home'], ['cal', 'Calendario', 'cal'], ['charts', 'Gráficos', 'chart'], ['hist', 'Historial', 'list'], ['set', 'Ajustes', 'set']];
+const TABS = [['home', 'Inicio', 'home'], ['cal', 'Calendario', 'cal'], null, ['charts', 'Gráficos', 'chart'], ['hist', 'Historial', 'list']];
 
 function renderNav() {
-  $('#nav').innerHTML = TABS.map(([id, label, ic]) =>
-    `<button type="button" data-act="tab" data-tab="${id}" class="${S.ui.tab === id ? 'on' : ''}" aria-label="${label}" ${S.ui.tab === id ? 'aria-current="page"' : ''}>${svg(ic)}${label}</button>`).join('');
-  $('#fab').hidden = S.ui.tab === 'home' || S.ui.tab === 'set';
+  $('#nav').innerHTML = TABS.map((x) => {
+    if (!x) return `<button type="button" class="plus" data-act="add" aria-label="Agregar movimiento"><span>${svg('plus', 26, 2.6)}</span></button>`;
+    const [id, label, ic] = x, on = S.ui.tab === id;
+    return `<button type="button" data-act="tab" data-tab="${id}" class="${on ? 'on' : ''}" ${on ? 'aria-current="page"' : ''}>${svg(ic, 24, on ? 2.2 : 1.8)}<span>${label}</span></button>`;
+  }).join('');
 }
+const gearBtn = () => `<button type="button" class="iconbtn" data-act="tab" data-tab="set" aria-label="Ajustes">${svg('gear', 22, 2)}</button>`;
+const closeBtn = () => `<button type="button" class="iconbtn" data-act="close-sheet" aria-label="Cerrar">${svg('x', 20, 2.2)}</button>`;
 
 function renderBanner() {
   if (!Store.failed) return;
   const v = $('#view');
-  if (v && !v.querySelector('.warn')) v.insertAdjacentHTML('afterbegin', '<div class="warn">No se pudo guardar en este navegador. Si estás en modo privado, abre la app en una pestaña normal o instálala en la pantalla de inicio.</div>');
+  if (v && !v.querySelector('.warn')) v.insertAdjacentHTML('afterbegin', '<div class="warn">El último cambio no se pudo guardar. Cierra la app del todo, ábrela otra vez y revisa si está.</div>');
 }
 
 /* ── Inicio ── */
@@ -274,10 +324,10 @@ function donutSvg(items, total, center) {
     off += len; return s;
   }).join('') : '';
   return `<svg width="128" height="128" viewBox="0 0 128 128" role="img" aria-label="Gasto por categoría">
-    <circle cx="64" cy="64" r="${R}" fill="none" stroke="#1F2A3A" stroke-width="14"/>
-    <g transform="rotate(-90 64 64)" fill="none" stroke-width="14">${segs}</g>
-    <text x="64" y="64" text-anchor="middle" fill="#E6EDF6" font-family="var(--head)" font-size="${center.length > 9 ? 14 : 16}" font-weight="700">${esc(center)}</text>
-    <text x="64" y="82" text-anchor="middle" fill="#8A99AD" font-size="11">${S.ui.donut === 'week' ? 'esta semana' : 'este mes'}</text></svg>`;
+    <circle cx="64" cy="64" r="${R}" fill="none" stroke="#1C2737" stroke-width="16"/>
+    <g transform="rotate(-90 64 64)" fill="none" stroke-width="16">${segs}</g>
+    <text x="64" y="64" text-anchor="middle" fill="#E6EDF6" font-family="var(--head)" font-size="${center.length > 10 ? 12.5 : center.length > 9 ? 14 : 16}" font-weight="700">${esc(center)}</text>
+    <text x="64" y="82" text-anchor="middle" fill="#93A3B8" font-size="12">${S.ui.donut === 'week' ? 'esta semana' : 'este mes'}</text></svg>`;
 }
 
 function homeDetail(open, byCat, otrosIds, range) {
@@ -294,7 +344,7 @@ function homeDetail(open, byCat, otrosIds, range) {
   const c = catById(open) || OTHER;
   const rows = subBreakdown(e, c.color).map((s) => `<div class="drow"><span class="dot" style="background:${s.color}"></span><span class="nm">${esc(s.name)}</span><span class="mb"><i style="width:${Math.max(4, Math.round((s.c * 100) / e.c))}%;background:${s.color}"></i></span><span class="am">${fmt(s.c)}</span></div>`).join('');
   return `<div class="detail"><div class="dtitle"><b>${esc(c.emoji)} ${esc(c.name)}</b><span class="muted">${soles(e.c)}</span></div>${rows}
-    <button type="button" class="linkbtn" style="margin-top:6px" data-act="goto-hist" data-cat="${esc(open)}" data-sub="" data-from="${range[0]}" data-to="${range[1]}">Ver movimientos <b>›</b></button></div>`;
+    <button type="button" class="btn tonal" data-act="goto-hist" data-cat="${esc(open)}" data-sub="" data-from="${range[0]}" data-to="${range[1]}">Ver movimientos</button></div>`;
 }
 
 function renderHome() {
@@ -326,29 +376,36 @@ function renderHome() {
     }).join('')
     : '<div class="empty">Aún no hay gastos en este periodo.</div>';
 
+  const rest7 = wBud - wSp;
+  const status = rest7 >= 0
+    ? (left === 1 ? `Te quedan <b>${soles(rest7)}</b> para hoy, último día de la semana.` : `Te quedan <b>${soles(rest7)}</b>: unos <b>${soles(Math.floor(rest7 / left))}</b> por día, contando hoy.`)
+    : `Te pasaste por <b class="bad">${soles(-rest7)}</b>. La semana nueva empieza el lunes.`;
+  // Columnas L–D: lo gastado cada día del presupuesto semanal.
+  const dv = [0, 1, 2, 3, 4, 5, 6].map((n) => { const x = addDays(ws, n); return { x, c: sumRange('expense', x, x, 'w') }; });
+  const dMax = Math.max(wBud / 4, ...dv.map((o) => o.c), 1);
+  const cols = dv.map((o, n) => `<button type="button" class="${o.x === t ? 'now' : o.x > t ? 'fut' : ''}" data-act="goto-day" data-date="${o.x}" aria-label="${DIAS_LARGOS[(n + 1) % 7]}, ${soles(o.c)}"><em>${o.c ? Math.round(o.c / 100) : ''}</em><i style="height:${o.c ? Math.max(5, Math.round((o.c * 44) / dMax)) : 3}px"></i><span>${'LMMJVSD'[n]}</span></button>`).join('');
+  const meter = (sp, bud, lv) => `<div class="bar"><i style="width:${Math.min(100, bud ? (sp * 100) / bud : 100)}%;background:${COLOR[lv]}"></i><u style="left:${g}%"></u></div>`;
+
   return `
-  <div class="top"><div><div class="mono">${DIAS_LARGOS[d.getDay()].slice(0, 3)} ${d.getDate()} ${MESES[d.getMonth()]} ${d.getFullYear()}</div><h1>Resumen</h1></div>
-    <div class="avail"><span class="mono">Disponible</span><b>${soles(available())}</b></div></div>
-  <div class="pair">
-    <div class="card kpi wide"><div class="mono">Esta semana</div>
-      <div class="big" style="color:${COLOR[wLv]}">${pct(wSp, wBud)}%</div>
-      <div class="bar"><i style="width:${Math.min(100, wBud ? (wSp * 100) / wBud : 100)}%;background:${COLOR[wLv]}"></i><u style="left:${g}%"></u></div>
-      <div><b>${soles(wSp)}</b><small>de S/ ${fmtB(wBud)} · ${left === 1 ? 'queda 1 día' : `quedan ${left} días`}</small></div></div>
-    <div class="card kpi"><div class="mono">Mes</div>
-      <div class="big" style="color:${COLOR[mLv]}">${pct(mSp, mBud)}%</div>
-      <div class="bar"><i style="width:${Math.min(100, mBud ? (mSp * 100) / mBud : 100)}%;background:${COLOR[mLv]}"></i><u style="left:${g}%"></u></div>
-      <div><b>${soles(mSp)}</b><small>de S/ ${fmtB(mBud)}</small></div></div>
+  <div class="top home"><div><p class="sub">Disponible hoy, ${d.getDate()} de ${MESES_LARGOS[d.getMonth()].toLowerCase()}</p><h1 class="avail">${soles(available())}</h1></div>${gearBtn()}</div>
+  <div class="card hero kpi-w">
+    <div class="row between"><h2>Esta semana</h2><span class="muted">${rangeLabel(ws, addDays(ws, 6))}</span></div>
+    <div class="herorow"><div class="big ${pct(wSp, wBud) > 99 ? 'sm' : ''}" style="color:${COLOR[wLv]}">${pct(wSp, wBud)}%</div><div class="cols">${cols}</div></div>
+    ${meter(wSp, wBud, wLv)}
+    <div class="row between under"><span><b>${soles(wSp)}</b> de S/ ${fmtB(wBud)}</span><span>${left === 1 ? 'queda 1 día' : `quedan ${left} días`}</span></div>
+    <p class="status">${status}</p>
   </div>
-  <div class="prev"><div><b class="lbl2" style="font-weight:600">Semana pasada</b> <span class="lbl2">${rangeLabel(pws, addDays(pws, 6))}</span></div>
-    <div class="row gap10"><div class="mini"><i style="width:${Math.min(100, pBud ? (pSp * 100) / pBud : 100)}%;background:${COLOR[pLv]}"></i></div><b>${soles(pSp)}</b><b style="color:${COLOR[pLv]}">${pct(pSp, pBud)}%</b></div></div>
+  <div class="pair">
+    <div class="card kpi kpi-m"><h2>${MESES_LARGOS[d.getMonth()]}</h2><div class="mid" style="color:${COLOR[mLv]}">${pct(mSp, mBud)}%</div>${meter(mSp, mBud, mLv)}<p><b>${soles(mSp)}</b> de S/ ${fmtB(mBud)}</p></div>
+    <div class="card kpi quiet kpi-p"><h2>Semana pasada</h2><div class="mid" style="color:${COLOR[pLv]}">${pct(pSp, pBud)}%</div>${meter(pSp, pBud, pLv)}<p><b>${soles(pSp)}</b> de S/ ${fmtB(pBud)}</p></div>
+  </div>
   <div class="card">
     <div class="row between"><h2>En qué gastaste</h2>
       <div class="seg" role="group" aria-label="Periodo"><button type="button" data-act="donut" data-v="week" class="${week ? 'on' : ''}">Semana</button><button type="button" data-act="donut" data-v="month" class="${!week ? 'on' : ''}">Mes</button></div></div>
     <div class="donut-row">${donutSvg(items, total, soles(total))}<div class="legend">${legend}</div></div>
-    ${items.length ? `<div class="hint">Toca una categoría para ver sus subcategorías</div>` : ''}
+    ${items.length && !open ? '<p class="hint">Toca una categoría para ver sus subcategorías.</p>' : ''}
     ${homeDetail(open, byCat, otrosIds, range)}
-  </div>
-  <button type="button" class="cta" data-act="add">${svg('plus', 20, 2.4)}Gasto</button>`;
+  </div>`;
 }
 
 /* ── Calendario ── */
@@ -358,6 +415,7 @@ function renderCal() {
   const first = key + '-01', last = monthEnd(first);
   const totals = dayTotals(key);
   const maxV = Math.max(0, ...Object.values(totals));
+  const monthAll = Object.values(totals).reduce((a, b) => a + b, 0);
   const sel = S.ui.calDay && S.ui.calDay.slice(0, 7) === key ? S.ui.calDay : (t.slice(0, 7) === key ? t : first);
   const start = weekStart(first), end = addDays(weekStart(last), 6);
   let cells = '';
@@ -365,9 +423,10 @@ function renderCal() {
     const inM = d >= first && d <= last;
     if (!inM) { cells += `<div class="day out" aria-hidden="true"><span class="n">${parse(d).getDate()}</span></div>`; continue; }
     const v = totals[d] || 0;
-    const cls = ['day', d > t ? 'fut' : '', d === t ? 'today' : '', v > 0 && v === maxV ? 'max' : '', d === sel ? 'picked' : ''].join(' ');
+    const cls = ['day', d > t ? 'fut' : '', d === t ? 'today' : '', d === sel ? 'picked' : ''].join(' ');
+    const heat = v ? ` style="background:rgba(248,113,113,${(0.07 + 0.25 * Math.sqrt(v / maxV)).toFixed(3)})"` : '';
     const amt = v ? (v >= 1000000 ? Math.round(v / 100000) / 10 + 'k' : v >= 100000 ? Math.round(v / 100) : fmt(v)) : '';
-    cells += `<button type="button" class="${cls}" data-act="day" data-date="${d}" aria-label="${parse(d).getDate()} de ${MESES_LARGOS[parse(d).getMonth()].toLowerCase()}${v ? ', gastaste ' + soles(v) : ''}"><span class="n">${parse(d).getDate()}</span>${v ? `<span class="a">${amt}</span>` : ''}</button>`;
+    cells += `<button type="button" class="${cls}"${heat} data-act="day" data-date="${d}" aria-label="${parse(d).getDate()} de ${MESES_LARGOS[parse(d).getMonth()].toLowerCase()}${v ? ', gastaste ' + soles(v) : ''}"><span class="n">${parse(d).getDate()}</span>${v ? `<span class="a">${amt}</span>` : ''}</button>`;
   }
   const [y, m] = key.split('-').map(Number);
   const dayMov = S.state.movements.filter((x) => x.date === sel).sort((a, b) => b.id - a.id);
@@ -375,19 +434,19 @@ function renderCal() {
   const sd = parse(sel);
   return `
   <div class="calhead">
-    <button type="button" class="iconbtn" data-act="cal-nav" data-n="-1" aria-label="Mes anterior">${svg('left', 20, 2)}</button>
+    <button type="button" class="iconbtn" data-act="cal-nav" data-n="-1" aria-label="Mes anterior">${svg('left', 22, 2.2)}</button>
     <div class="calttl"><h1>${MESES_LARGOS[m - 1]} ${y}</h1>
-      <button type="button" class="pill" data-act="cal-today">Ir a hoy</button>
-      <input class="monthpick" type="month" value="${key}" data-bind="calmonth" aria-label="Elegir mes y año"></div>
-    <button type="button" class="iconbtn" data-act="cal-nav" data-n="1" aria-label="Mes siguiente">${svg('right', 20, 2)}</button>
+      <input class="monthpick" type="month" value="${key}" data-bind="calmonth" aria-label="Elegir mes y año">
+      ${key === t.slice(0, 7) && sel === t ? `<p class="sub">Gastaste ${soles(monthAll)}</p>` : '<button type="button" class="pill" data-act="cal-today">Ir a hoy</button>'}</div>
+    <button type="button" class="iconbtn" data-act="cal-nav" data-n="1" aria-label="Mes siguiente">${svg('right', 22, 2.2)}</button>
   </div>
   <div class="dow"><span>L</span><span>M</span><span>M</span><span>J</span><span>V</span><span>S</span><span>D</span></div>
   <div class="grid">${cells}</div>
-  <div class="legend2"><span><b>12.50</b> gasto del día</span><span><i></i>día de mayor gasto</span></div>
+  <p class="hint cal">Más rojo, más gasto ese día.</p>
   <div class="card daypanel">
-    <div class="row between"><div class="mono">${DIAS_LARGOS[sd.getDay()]} ${sd.getDate()}${sel === t ? ' · Hoy' : ''}</div><div class="daytotal">${soles(dayExp)}</div></div>
-    ${dayMov.length ? dayMov.map((m) => mvRow(m)).join('') : '<div class="empty" style="padding:6px">Sin movimientos este día.</div>'}
-    <button type="button" class="btn-o" data-act="add" data-date="${sel}">${svg('plus', 18, 2.2)}Agregar a este día</button>
+    <div class="row between"><h2>${sel === t ? 'Hoy, ' + DIAS_LARGOS[sd.getDay()].toLowerCase() : DIAS_LARGOS[sd.getDay()]} ${sd.getDate()}</h2><div class="daytotal">${soles(dayExp)}</div></div>
+    ${dayMov.length ? dayMov.map((m) => mvRow(m)).join('') : '<div class="empty">Sin movimientos este día.</div>'}
+    <button type="button" class="btn tonal" data-act="add" data-date="${sel}">${svg('plus', 18, 2.2)}Agregar a este día</button>
   </div>`;
 }
 
@@ -396,12 +455,12 @@ function mvRow(m, showDate) {
   if (m.type === 'expense') {
     const c = catById(m.cat) || OTHER;
     ic = c.emoji; name = c.name; color = c.color; cls = ''; sign = '';
-    sub = [m.sub, m.note].filter(Boolean).join(' · ');
-  } else if (m.type === 'saving') { ic = '🏦'; name = 'Aporte a ahorro'; color = '#22D3EE'; cls = 'sav'; sign = '→ '; }
+    sub = [m.sub, m.note].filter(Boolean).join(', ');
+  } else if (m.type === 'saving') { ic = '🏦'; name = 'Ahorro'; color = '#22D3EE'; cls = 'sav'; sign = ''; }
   const bud = m.type === 'expense' ? (m.budget === 'm' ? 'Mensual' : 'Semanal') : '';
   return `<button type="button" class="mv" data-act="edit" data-id="${m.id}" aria-label="Editar ${esc(name)} ${fmt(m.c)} soles">
-    <span class="ic" style="background:${hexRgba(color, 0.12)};border-color:${hexRgba(color, 0.35)}">${ic}</span>
-    <span class="tx"><b>${esc(name)}</b><small>${esc([showDate ? shortDate(m.date) : '', sub, bud].filter(Boolean).join(' · '))}</small></span>
+    <span class="ic" style="background:${hexRgba(color, 0.18)}">${ic}</span>
+    <span class="tx"><b>${esc(name)}</b><small>${esc([showDate ? shortDate(m.date) : '', sub, bud].filter(Boolean).join(', '))}</small></span>
     <span class="am ${cls}">${sign}${fmt(m.c)}</span></button>`;
 }
 
@@ -445,7 +504,6 @@ function expTotals(from, to, scope) {
   }
   return byCat;
 }
-const kmoney = (c) => (c >= 1000000 ? 'S/ ' + (c / 100000).toFixed(1).replace(/\.0$/, '') + 'k' : soles(c));
 const sumEntries = (map) => [...map.values()].reduce((a, e) => a + e.c, 0);
 const periodRange = (m) => (m === 'all' ? ['0000-01-01', '9999-12-31'] : [m + '-01', monthEnd(m + '-01')]);
 const monthName = (k) => `${MESES_LARGOS[Number(k.slice(5)) - 1]} ${k.slice(0, 4)}`;
@@ -460,7 +518,7 @@ function chMonths() {
 }
 
 function bars({ labels, values, budget, colors, unit = 'S/', h = 150, hits, sel = -1 }) {
-  const W = 340, H = h, padB = 22, padT = 18;
+  const W = 329, H = h, padB = 22, padT = 18;
   const max = Math.max(...values, budget || 0, 1) * 1.12;
   const n = values.length, step = W / n, bw = Math.min(30, step * 0.62), ih = H - padB - padT;
   const y = (v) => H - padB - (v / max) * ih;
@@ -469,13 +527,13 @@ function bars({ labels, values, budget, colors, unit = 'S/', h = 150, hits, sel 
   values.forEach((v, i) => {
     const x = step * i + (step - bw) / 2, hh = (v / max) * ih;
     const op = sel >= 0 && i !== sel ? 0.45 : 1;
-    out += `<rect x="${x.toFixed(1)}" y="${(H - padB - hh).toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(hh, v > 0 ? 2 : 0).toFixed(1)}" rx="5" fill="${colors ? colors[i] : '#22D3EE'}" opacity="${op}"/>`;
-    if (v > 0) out += `<text x="${(x + bw / 2).toFixed(1)}" y="${(H - padB - hh - 5).toFixed(1)}" text-anchor="middle" font-size="10" fill="#E6EDF6">${Math.round(v / 100)}</text>`;
-    out += `<text x="${(x + bw / 2).toFixed(1)}" y="${H - 6}" text-anchor="middle" font-size="10" fill="${i === sel ? '#22D3EE' : '#8A99AD'}" ${i === sel ? 'font-weight="700"' : ''}>${esc(labels[i])}</text>`;
+    out += `<rect x="${x.toFixed(1)}" y="${(H - padB - hh).toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(hh, v > 0 ? 2 : 0).toFixed(1)}" rx="6" fill="${colors ? colors[i] : '#22D3EE'}" opacity="${op}"/>`;
+    if (v > 0) out += `<text x="${(x + bw / 2).toFixed(1)}" y="${(H - padB - hh - 5).toFixed(1)}" text-anchor="middle" font-size="11" fill="#E6EDF6">${Math.round(v / 100)}</text>`;
+    out += `<text x="${(x + bw / 2).toFixed(1)}" y="${H - 6}" text-anchor="middle" font-size="11" fill="${i === sel ? '#22D3EE' : '#93A3B8'}" ${i === sel ? 'font-weight="700"' : ''}>${esc(labels[i])}</text>`;
   });
   if (budget) {
     const yy = y(budget);
-    out += `<line x1="0" y1="${yy.toFixed(1)}" x2="${W}" y2="${yy.toFixed(1)}" stroke="#8A99AD" stroke-dasharray="4 4"/><text x="${W}" y="${(yy - 4).toFixed(1)}" text-anchor="end" font-size="10" fill="#8A99AD">${unit} ${Math.round(budget / 100)}</text>`;
+    out += `<line x1="0" y1="${yy.toFixed(1)}" x2="${W}" y2="${yy.toFixed(1)}" stroke="#8A99AD" stroke-dasharray="4 4"/><text x="${W}" y="${(yy - 4).toFixed(1)}" text-anchor="end" font-size="11" fill="#93A3B8">${unit} ${Math.round(budget / 100)}</text>`;
   }
   if (hits) values.forEach((_, i) => { if (hits[i]) out += `<rect x="${(step * i).toFixed(1)}" y="0" width="${step.toFixed(1)}" height="${H}" fill="transparent" ${hits[i]} style="cursor:pointer"/>`; });
   return out + '</svg>';
@@ -492,7 +550,7 @@ function stackBars(win, scope, selected) {
     if (!agg[k]) continue;
     agg[k][m.cat] = (agg[k][m.cat] || 0) + m.c;
   }
-  const W = 340, H = 176, padB = 22, padT = 18, n = win.length, step = W / n, bw = Math.min(28, step * 0.68), ih = H - padB - padT;
+  const W = 329, H = 176, padB = 22, padT = 18, n = win.length, step = W / n, bw = Math.min(28, step * 0.68), ih = H - padB - padT;
   const tots = win.map((k) => Object.values(agg[k]).reduce((a, b) => a + b, 0));
   const budget = scope === 'm' ? budgetAt('m', monthStart(today())) : 0;
   const max = Math.max(...tots, budget, 1) * 1.1;
@@ -506,15 +564,15 @@ function stackBars(win, scope, selected) {
       const hh = (agg[k][id] / max) * ih;
       y -= hh;
       const c = catById(id) || OTHER;
-      out += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(hh, 0.5).toFixed(1)}" fill="${c.color}" stroke="#121821" stroke-width="1" opacity="${dim ? 0.4 : 1}"/>`;
+      out += `<rect x="${x.toFixed(1)}" y="${y.toFixed(1)}" width="${bw.toFixed(1)}" height="${Math.max(hh, 0.5).toFixed(1)}" fill="${c.color}" stroke="#101824" stroke-width="1.5" opacity="${dim ? 0.4 : 1}"/>`;
     });
-    if (tots[i] > 0 && (n <= 8 || k === selected)) out += `<text x="${(x + bw / 2).toFixed(1)}" y="${(y - 5).toFixed(1)}" text-anchor="middle" font-size="10" fill="#E6EDF6">${Math.round(tots[i] / 100)}</text>`;
+    if (tots[i] > 0 && (n <= 8 || k === selected)) out += `<text x="${(x + bw / 2).toFixed(1)}" y="${(y - 5).toFixed(1)}" text-anchor="middle" font-size="11" fill="#E6EDF6">${Math.round(tots[i] / 100)}</text>`;
     const sel = k === selected;
-    out += `<text x="${(x + bw / 2).toFixed(1)}" y="${H - 6}" text-anchor="middle" font-size="10" fill="${sel ? '#22D3EE' : '#8A99AD'}" ${sel ? 'font-weight="700"' : ''}>${MESES[Number(k.slice(5)) - 1]}</text>`;
+    out += `<text x="${(x + bw / 2).toFixed(1)}" y="${H - 6}" text-anchor="middle" font-size="11" fill="${sel ? '#22D3EE' : '#93A3B8'}" ${sel ? 'font-weight="700"' : ''}>${MESES[Number(k.slice(5)) - 1]}</text>`;
   });
   if (budget) {
     const yy = H - padB - (budget / max) * ih;
-    out += `<line x1="0" y1="${yy.toFixed(1)}" x2="${W}" y2="${yy.toFixed(1)}" stroke="#8A99AD" stroke-dasharray="4 4"/><text x="${W}" y="${(yy - 4).toFixed(1)}" text-anchor="end" font-size="10" fill="#8A99AD">S/ ${Math.round(budget / 100)}</text>`;
+    out += `<line x1="0" y1="${yy.toFixed(1)}" x2="${W}" y2="${yy.toFixed(1)}" stroke="#8A99AD" stroke-dasharray="4 4"/><text x="${W}" y="${(yy - 4).toFixed(1)}" text-anchor="end" font-size="11" fill="#93A3B8">S/ ${Math.round(budget / 100)}</text>`;
   }
   win.forEach((k, i) => { out += `<rect x="${(step * i).toFixed(1)}" y="0" width="${step.toFixed(1)}" height="${H}" fill="transparent" data-act="pick-month" data-m="${k}" style="cursor:pointer"/>`; });
   return out + '</svg>';
@@ -530,17 +588,17 @@ function bigDonut(items, total, l1, l2) {
     return s;
   }).join('') : '';
   return `<svg viewBox="0 0 160 160" width="176" height="176" style="flex-shrink:0" role="img" aria-label="Gasto por categoría">
-    <circle cx="80" cy="80" r="${R}" fill="none" stroke="#1F2A3A" stroke-width="18"/>
-    <g transform="rotate(-90 80 80)" fill="none" stroke-width="18">${segs}</g>
+    <circle cx="80" cy="80" r="${R}" fill="none" stroke="#1C2737" stroke-width="20"/>
+    <g transform="rotate(-90 80 80)" fill="none" stroke-width="20">${segs}</g>
     <text x="80" y="78" text-anchor="middle" fill="#E6EDF6" font-family="var(--head)" font-size="${l1.length > 10 ? 15 : 18}" font-weight="700">${esc(l1)}</text>
-    <text x="80" y="97" text-anchor="middle" fill="#8A99AD" font-size="11">${esc(l2)}</text></svg>`;
+    <text x="80" y="97" text-anchor="middle" fill="#93A3B8" font-size="12">${esc(l2)}</text></svg>`;
 }
 
 function deltaHtml(cur, prev, label) {
   if (cur === 0 && prev === 0) return '';
   const d = cur - prev;
   if (d === 0) return `<small class="muted">igual que ${label}</small>`;
-  return `<small class="${d > 0 ? 'bad' : 'good'}">${d > 0 ? '▲ +' : '▼ −'}${fmt(Math.abs(d))} vs ${label}</small>`;
+  return `<small class="${d > 0 ? 'bad' : 'good'}">${fmt(Math.abs(d))} ${d > 0 ? 'más' : 'menos'} que ${label}</small>`;
 }
 
 function renderCharts() {
@@ -558,7 +616,7 @@ function renderCharts() {
   if (prevKey && isCur) { const dn = parse(t).getDate(), last = parse(prevTo).getDate(); prevTo = prevKey + '-' + pad(Math.min(dn, last)); }
   const prevCat = prevKey ? expTotals(prevKey + '-01', prevTo, sc) : null;
   const prevTotal = prevCat ? sumEntries(prevCat) : 0;
-  const prevLbl = prevKey ? MESES[Number(prevKey.slice(5)) - 1] + (isCur ? ' al ' + parse(t).getDate() : '') : '';
+  const prevLbl = prevKey ? (isCur ? `al ${parse(t).getDate()} de ` : '') + MESES[Number(prevKey.slice(5)) - 1] : '';
   const income = sumRange('income', from, to), saving = sumRange('saving', from, to);
   if (ch.cat && !byCat.has(ch.cat)) ch.cat = null;
 
@@ -569,10 +627,10 @@ function renderCharts() {
     .map(([k, l]) => `<button type="button" data-act="ch-scope" data-v="${k}" class="${sc === k ? 'on' : ''}">${l}</button>`).join('');
 
   // KPIs
-  const kpis = `<div class="kpis">
-    <div class="card kp"><span class="mono">Gastos</span><b>${kmoney(total)}</b>${prevKey ? deltaHtml(total, prevTotal, prevLbl) : '<small class="muted">todo el tiempo</small>'}</div>
-    <div class="card kp"><span class="mono">Ingresos</span><b class="inc">${kmoney(income)}</b><small class="muted">${income ? 'registrados' : 'sin registros'}</small></div>
-    <div class="card kp"><span class="mono">Ahorro</span><b class="sav">${kmoney(saving)}</b><small class="muted">${income > 0 ? Math.round((saving * 100) / income) + '% de ingresos' : 'enviado'}</small></div></div>`;
+  const kpis = `<div class="card kpis">
+    <div class="kp main"><p class="sub">Gastaste</p><b>${soles(total)}</b>${prevKey ? deltaHtml(total, prevTotal, prevLbl) : '<small class="muted">en todo el tiempo</small>'}</div>
+    <div class="kp"><p class="sub">Ingresos</p><b class="inc">${soles(income)}</b></div>
+    <div class="kp"><p class="sub">Ahorro${income > 0 && saving > 0 ? ` (${Math.round((saving * 100) / income)}%)` : ''}</p><b class="sav">${soles(saving)}</b></div></div>`;
 
   // Círculo por categoría / subcategoría
   let donutCard;
@@ -585,10 +643,10 @@ function renderCharts() {
       const c = catById(id) || OTHER, e = byCat.get(id), p = Math.round((e.c * 100) / total);
       let d = '';
       if (prevCat) { const pv = prevCat.has(id) ? prevCat.get(id).c : 0; const dd = e.c - pv; d = pv === 0 ? ' · nuevo' : dd === 0 ? '' : ` · <span class="${dd > 0 ? 'bad' : 'good'}">${dd > 0 ? '▲' : '▼'} ${fmt(Math.abs(dd))}</span>`; }
-      return `<button type="button" class="lrow" data-act="drill" data-cat="${esc(id)}"><span class="em" style="background:${hexRgba(c.color, 0.14)};border-color:${hexRgba(c.color, 0.4)}">${esc(c.emoji)}</span><span class="nm">${esc(c.name)}<small>${p}%${d}</small><i class="mb2"><u style="width:${p}%;background:${c.color}"></u></i></span><span class="am">${fmt(e.c)}</span><span class="muted">${svg('chev', 16, 2)}</span></button>`;
+      return `<button type="button" class="lrow" data-act="drill" data-cat="${esc(id)}"><span class="em" style="background:${hexRgba(c.color, 0.18)}">${esc(c.emoji)}</span><span class="nm">${esc(c.name)}<small>${p}%${d}</small><i class="mb2"><u style="width:${p}%;background:${c.color}"></u></i></span><span class="am">${fmt(e.c)}</span><span class="muted">${svg('chev', 16, 2)}</span></button>`;
     }).join('');
-    donutCard = `<div class="card"><div class="row between"><h2>Por categoría</h2><span class="muted" style="font-size:12px">toca para ver subcategorías</span></div>
-      <div class="donut-row" style="justify-content:center;margin:10px 0 6px">${bigDonut(items, total, soles(total), ch.month === 'all' ? 'todo' : MESES[Number(ch.month.slice(5)) - 1])}</div>
+    donutCard = `<div class="card"><div class="row between"><h2>Por categoría</h2><span class="muted">toca para abrir</span></div>
+      <div class="donut-row solo">${bigDonut(items, total, soles(total), ch.month === 'all' ? 'todo' : MESES[Number(ch.month.slice(5)) - 1])}</div>
       <div class="lrows">${rows}</div></div>`;
   } else {
     const c = catById(ch.cat) || OTHER, e = byCat.get(ch.cat), subs = subBreakdown(e, c.color);
@@ -597,10 +655,10 @@ function renderCharts() {
       const p = Math.round((s.c * 100) / e.c);
       return `<button type="button" class="lrow" data-act="goto-hist" data-cat="${esc(ch.cat)}" data-sub="${esc(s.key)}" data-from="${ch.month === 'all' ? '' : from}" data-to="${ch.month === 'all' ? '' : to}"><span class="dot" style="background:${s.color};width:12px;height:12px"></span><span class="nm">${esc(s.name)}<small>${p}% de ${esc(c.name)}</small><i class="mb2"><u style="width:${p}%;background:${s.color}"></u></i></span><span class="am">${fmt(s.c)}</span><span class="muted">${svg('chev', 16, 2)}</span></button>`;
     }).join('');
-    donutCard = `<div class="card"><div class="row between"><button type="button" class="pill" style="margin:0" data-act="undrill">‹ Todas</button><h2>${esc(c.emoji)} ${esc(c.name)}</h2></div>
-      <div class="donut-row" style="justify-content:center;margin:10px 0 6px">${bigDonut(items, e.c, soles(e.c), Math.round((e.c * 100) / total) + '% del gasto')}</div>
+    donutCard = `<div class="card"><div class="row between"><h2>${esc(c.emoji)} ${esc(c.name)}</h2><button type="button" class="pill" data-act="undrill">Ver todas</button></div>
+      <div class="donut-row solo">${bigDonut(items, e.c, soles(e.c), Math.round((e.c * 100) / total) + '% del gasto')}</div>
       <div class="lrows">${rows}</div>
-      <button type="button" class="btn-o" style="margin-top:10px" data-act="goto-hist" data-cat="${esc(ch.cat)}" data-sub="" data-from="${ch.month === 'all' ? '' : from}" data-to="${ch.month === 'all' ? '' : to}">Ver todos los movimientos</button></div>`;
+      <button type="button" class="btn tonal" data-act="goto-hist" data-cat="${esc(ch.cat)}" data-sub="" data-from="${ch.month === 'all' ? '' : from}" data-to="${ch.month === 'all' ? '' : to}">Ver todos los movimientos</button></div>`;
   }
 
   // Comparación con el mes anterior
@@ -616,7 +674,7 @@ function renderCharts() {
         <div class="cb"><i style="width:${(r.cur * 100) / mx}%;background:${c.color}"></i></div><div class="cb"><i style="width:${(r.prev * 100) / mx}%;background:#4B5A70"></i></div></div>`;
     }).join('');
     cmpCard = `<div class="card chart"><h2>${esc(MESES_LARGOS[Number(ch.month.slice(5)) - 1])} frente a ${esc(MESES_LARGOS[Number(prevKey.slice(5)) - 1].toLowerCase())}</h2>
-      <p>Barra de color = este mes · barra gris = mes anterior${isCur ? ' (hasta el día ' + parse(t).getDate() + ', para comparar parejo)' : ''}.</p>${html}</div>`;
+      <p>En color, este mes; en gris, el anterior${isCur ? ' hasta el día ' + parse(t).getDate() : ''}.</p>${html}</div>`;
   }
 
   // Evolución mensual apilada
@@ -631,7 +689,7 @@ function renderCharts() {
   if (ch.month === 'all') { for (let i = 7; i >= 0; i--) wsList.push(addDays(weekStart(t), -7 * i)); }
   else { for (let s = weekStart(from); s <= to; s = addDays(s, 7)) wsList.push(s); }
   const wv = wsList.map(weekSpent), wc = wsList.map((s, i) => COLOR[level(wv[i], budgetAt('w', s))]);
-  const weeks = `<div class="card chart"><h2>Semanas · presupuesto semanal</h2><p>Semana completa (lun–dom), con la línea de tu presupuesto. Color según tus umbrales.</p>${bars({ labels: wsList.map(shortDate), values: wv, budget: budgetAt('w', wsList[wsList.length - 1]), colors: wc })}</div>`;
+  const weeks = `<div class="card chart"><h2>Semana a semana</h2><p>De lunes a domingo, contra tu presupuesto semanal.</p>${bars({ labels: wsList.map(shortDate), values: wv, budget: budgetAt('w', wsList[wsList.length - 1]), colors: wc })}</div>`;
 
   // Día de la semana
   const wd = [0, 0, 0, 0, 0, 0, 0];
@@ -648,15 +706,15 @@ function renderCharts() {
   const sw = [];
   for (let i = 5; i >= 0; i--) sw.push(addMonths(base, -i));
   const sv = sw.map((k) => sumRange('saving', k + '-01', monthEnd(k + '-01')));
-  const sav = `<div class="card chart"><h2>Ahorro enviado por mes</h2><p>${sv.some((v) => v) ? 'Aportes a ahorro de los últimos 6 meses.' : 'Registra un “Aporte a ahorro” para verlo aquí.'}</p>${bars({ labels: sw.map((k) => MESES[Number(k.slice(5)) - 1]), values: sv, colors: sv.map(() => '#22D3EE'), hits: sw.map((k) => `data-act="pick-month" data-m="${k}"`), sel: ch.month === 'all' ? -1 : sw.indexOf(ch.month) })}</div>`;
+  const sav = `<div class="card chart"><h2>Ahorro enviado por mes</h2><p>${sv.some((v) => v) ? 'Aportes a ahorro de los últimos 6 meses.' : 'Registra un ahorro con el botón + para verlo aquí.'}</p>${bars({ labels: sw.map((k) => MESES[Number(k.slice(5)) - 1]), values: sv, colors: sv.map(() => '#22D3EE'), hits: sw.map((k) => `data-act="pick-month" data-m="${k}"`), sel: ch.month === 'all' ? -1 : sw.indexOf(ch.month) })}</div>`;
 
   // Mayores gastos
   const top = S.state.movements.filter((m) => m.type === 'expense' && m.date >= from && m.date <= to && (sc === 'all' || m.budget === sc)).sort((a, b) => b.c - a.c).slice(0, 5);
-  const topCard = top.length ? `<div class="card"><h2 style="margin-bottom:4px">Mayores gastos</h2>${top.map((m) => mvRow(m, true)).join('')}</div>` : '';
+  const topCard = top.length ? `<div class="card"><h2>Mayores gastos</h2>${top.map((m) => mvRow(m, true)).join('')}</div>` : '';
 
-  return `<div class="top"><div><div class="mono">${ch.month === 'all' ? 'Todo el tiempo' : monthName(ch.month)}</div><h1>Gráficos</h1></div></div>
+  return `<div class="top"><div><h1>Gráficos</h1><p class="sub">${ch.month === 'all' ? 'Todo el tiempo' : monthName(ch.month)}</p></div>${gearBtn()}</div>
   <div class="slicer" role="group" aria-label="Mes">${slicer}</div>
-  <div class="seg wide" role="group" aria-label="Presupuesto" style="margin:10px 0 14px">${scopeSeg}</div>
+  <div class="seg wide" role="group" aria-label="Presupuesto">${scopeSeg}</div>
   <div class="stack">${kpis}${donutCard}${cmpCard}${evo}${weeks}${dow}${sav}${topCard}</div>`;
 }
 
@@ -718,10 +776,10 @@ function doCopy(rows) {
 }
 function renderCsvSheet() {
   const d = S.ui.sheet.d;
-  return `<div class="shead"><h2>Copiar historial</h2><button type="button" class="iconbtn" style="border:0;background:var(--bg2);color:var(--muted)" data-act="close-sheet" aria-label="Cerrar">${svg('x', 18, 2.2)}</button></div>
-  <p class="note" style="margin:0">No pude copiar automáticamente. Toca “Seleccionar todo” y luego “Copiar” en el menú de iOS.</p>
-  <textarea id="csvta" class="inp" readonly style="min-height:240px;font-family:var(--mono);font-size:12px">${esc(d.text)}</textarea>
-  <button type="button" class="save" data-act="csv-select">Seleccionar todo</button>`;
+  return `<div class="shead"><h2>Copiar historial</h2>${closeBtn()}</div>
+  <p class="note">No pude copiar automáticamente. Toca “Seleccionar todo” y luego “Copiar” en el menú de iOS.</p>
+  <textarea id="csvta" class="inp" readonly style="min-height:240px;font-size:16px">${esc(d.text)}</textarea>
+  <button type="button" class="btn primary save" data-act="csv-select">Seleccionar todo</button>`;
 }
 
 function renderHist() {
@@ -731,54 +789,120 @@ function renderHist() {
   S.state.movements.forEach((m) => months.add(m.date.slice(0, 7)));
   const list = [...months].sort().reverse();
   let html = '', lastD = '', sumE = 0;
+  const perDay = {};
+  for (const m of rows) if (m.type === 'expense') perDay[m.date] = (perDay[m.date] || 0) + m.c;
   for (const m of rows) {
     if (m.type === 'expense') sumE += m.c;
     if (m.date !== lastD) {
-      const dt = rows.filter((x) => x.date === m.date && x.type === 'expense').reduce((a, x) => a + x.c, 0);
-      html += `<div class="dayh"><span class="mono">${DIAS[parse(m.date).getDay()]} ${shortDate(m.date)}${m.date === t ? ' · hoy' : ''}</span><span class="muted" style="font-size:12px">${dt ? 'gastos ' + fmt(dt) : ''}</span></div>`;
+      const dt = perDay[m.date];
+      html += `${lastD ? '</div>' : ''}<div class="dayh"><h2>${m.date === t ? 'Hoy' : m.date === addDays(t, -1) ? 'Ayer' : DIAS_LARGOS[parse(m.date).getDay()]} <span class="muted">${shortDate(m.date)}</span></h2><span class="muted">${dt ? soles(dt) : ''}</span></div><div class="card list">`;
       lastD = m.date;
     }
     html += mvRow(m);
   }
+  if (html) html += '</div>';
   const monthOpts = [`<option value="cur">Este mes</option>`]
     .concat(list.filter((k) => k !== t.slice(0, 7)).map((k) => `<option value="${k}">${MESES_LARGOS[Number(k.slice(5)) - 1]} ${k.slice(0, 4)}</option>`))
     .concat('<option value="all">Todo</option>').join('');
-  const catOpts = ['<option value="">Todas las categorías</option>']
+  const catOpts = ['<option value="">Categorías</option>']
     .concat(cats().map((c) => `<option value="${c.id}">${c.emoji} ${esc(c.name)}</option>`))
     .concat('<option value="_inc">💰 Ingresos</option><option value="_sav">🏦 Ahorro</option>').join('');
   const chipTxt = [h.from ? `${shortDate(h.from)} – ${shortDate(h.to || h.from)}` : '', h.sub ? (h.sub === '__none' ? 'Sin subcategoría' : h.sub) : ''].filter(Boolean).join(' · ');
-  return `<div class="top"><div><div class="mono">${rows.length} movimientos</div><h1>Historial</h1></div><div class="avail"><span class="mono">Gastos</span><b>${soles(sumE)}</b></div></div>
-  <div class="two" style="margin-bottom:8px">
+  return `<div class="top"><div><h1>Historial</h1><p class="sub">${rows.length} ${rows.length === 1 ? 'movimiento' : 'movimientos'}, ${soles(sumE)} en gastos</p></div>${gearBtn()}</div>
+  <div class="two">
     <select class="sel" data-bind="hmonth" aria-label="Mes">${monthOpts.replace(`value="${h.from ? '' : h.month}"`, `value="${h.month}" selected`)}</select>
     <select class="sel" data-bind="hcat" aria-label="Categoría">${catOpts.replace(`value="${h.cat}"`, `value="${h.cat}" selected`)}</select>
   </div>
-  ${chipTxt ? `<div style="margin-bottom:8px"><button type="button" class="chip" data-act="clear-range">${esc(chipTxt)} ✕</button></div>` : ''}
-  <div class="two" style="margin-bottom:12px">
-    <button type="button" class="btn-o" data-act="copy-all">Copiar todo (CSV)</button>
-    <button type="button" class="btn-o" data-act="copy-view">Copiar lo filtrado</button>
+  ${chipTxt ? `<button type="button" class="chip" data-act="clear-range" aria-label="Quitar filtro ${esc(chipTxt)}">${esc(chipTxt)}${svg('x', 16, 2.4)}</button>` : ''}
+  <div class="two">
+    <button type="button" class="btn tonal" data-act="copy-all">${svg('copy', 18, 2)}Copiar todo</button>
+    <button type="button" class="btn plain" data-act="copy-view">Copiar lo filtrado</button>
   </div>
-  <div class="card" style="padding:8px 16px">${html || '<div class="empty">No hay movimientos con este filtro.</div>'}</div>`;
+  ${html || '<div class="card"><div class="empty">No hay movimientos con este filtro.</div></div>'}`;
 }
 
 /* ── Ajustes ── */
 function renderSet() {
   const s = S.state.settings, t = today();
-  const catRows = cats().map((c) => `<button type="button" class="catrow" data-act="cat-edit" data-cat="${c.id}"><span class="em" style="background:${hexRgba(c.color, 0.14)};border:1px solid ${hexRgba(c.color, 0.4)}">${esc(c.emoji)}</span><span class="nm">${esc(c.name)}<br><small>${c.budget === 'w' ? 'Semanal' : 'Mensual'} · ${c.subs.length} subcategorías</small></span><span class="muted">${svg('chev', 18, 2)}</span></button>`).join('');
-  return `<div class="top"><div><div class="mono">Todo editable</div><h1>Ajustes</h1></div></div>
-  <div class="card" style="margin-bottom:14px"><h2 style="margin-bottom:4px">Presupuestos</h2>
+  const catRows = cats().map((c) => `<button type="button" class="catrow" data-act="cat-edit" data-cat="${c.id}"><span class="em" style="background:${hexRgba(c.color, 0.18)}">${esc(c.emoji)}</span><span class="nm">${esc(c.name)}<br><small>${c.budget === 'w' ? 'Semanal' : 'Mensual'}, ${c.subs.length} subcategorías</small></span><span class="muted">${svg('chev', 18, 2)}</span></button>`).join('');
+  return `<div class="top"><div><h1>Ajustes</h1></div><button type="button" class="iconbtn" data-act="tab" data-tab="home" aria-label="Volver a Inicio">${svg('x', 20, 2.2)}</button></div>
+  ${statusCard()}
+  <div class="card"><h2>Presupuestos</h2>
     <div class="setrow"><span>Semanal (100%)<small>Desde esta semana en adelante</small></span><input class="inp" inputmode="decimal" data-bind="set-w" value="${fmt(budgetAt('w', weekStart(t)))}" aria-label="Presupuesto semanal"></div>
     <div class="setrow"><span>Mensual (100%)<small>Desde este mes en adelante</small></span><input class="inp" inputmode="decimal" data-bind="set-m" value="${fmt(budgetAt('m', monthStart(t)))}" aria-label="Presupuesto mensual"></div>
     <div class="setrow"><span>Verde hasta (%)</span><input class="inp" inputmode="numeric" data-bind="set-g" value="${s.greenMax}" aria-label="Verde hasta"></div>
     <div class="setrow"><span>Ámbar hasta (%)<small>Después es rojo</small></span><input class="inp" inputmode="numeric" data-bind="set-a" value="${s.amberMax}" aria-label="Ámbar hasta"></div></div>
-  <div class="card" style="margin-bottom:14px"><h2 style="margin-bottom:4px">Dinero disponible</h2>
+  <div class="card"><h2>Dinero disponible</h2>
     <div class="setrow"><span>Saldo inicial (S/)</span><input class="inp" inputmode="decimal" data-bind="set-ob" value="${fmt(s.openingBalance)}" aria-label="Saldo inicial"></div>
     <div class="setrow"><span>Desde la fecha<small>Antes de esta fecha nada resta</small></span><input class="inp" type="date" data-bind="set-od" value="${s.openingDate}" aria-label="Fecha del saldo inicial"></div>
-    <div class="note" style="margin-top:8px">Disponible = saldo inicial + ingresos − gastos − aportes a ahorro, hasta hoy.</div></div>
-  <div class="card" style="margin-bottom:14px"><div class="row between"><h2>Categorías</h2><button type="button" class="pill" style="margin:0" data-act="cat-new">+ Nueva</button></div>${catRows}</div>
-  <div class="card"><h2 style="margin-bottom:6px">Tus datos</h2>
-    <p class="note" style="margin:0">Se guardan solo en este iPhone, no en internet ni en GitHub. No hay respaldo: si borras los datos de Safari, eliminas la app o cambias de celular, el historial se pierde. Úsala siempre desde el ícono de la pantalla de inicio.</p>
-    <p class="note" style="margin:8px 0 0">Versión 2. Para guardar tu historial fuera de la app, usa “Copiar todo (CSV)” en la pestaña Historial.</p>
-    <p class="note" style="margin:8px 0 0">Almacenamiento protegido por el sistema: <b style="color:var(--text)">${S.ui.persisted === true ? 'sí' : S.ui.persisted === false ? 'no confirmado por iOS' : 'sin información'}</b>.</p></div>`;
+    <div class="note">Disponible = saldo inicial + ingresos − gastos − aportes a ahorro, hasta hoy.</div></div>
+  <div class="card"><div class="row between"><h2>Categorías</h2><button type="button" class="pill" data-act="cat-new">Nueva</button></div>${catRows}</div>`;
+}
+
+/* ── Estado y respaldo ── */
+function whenLabel(ms) {
+  if (!ms) return 'sin cambios nuevos';
+  const d = new Date(ms), day = iso(d), h = `${d.getHours()}:${pad(d.getMinutes())}`;
+  return day === today() ? 'hoy a las ' + h : day === addDays(today(), -1) ? 'ayer a las ' + h : `${shortDate(day)}, ${h}`;
+}
+function fileBackupAt() { try { return Number(localStorage.getItem('finanzas-respaldo')) || 0; } catch (_) { return 0; } }
+function statusCard() {
+  const mv = S.state.movements, ok = !Store.failed && Store.mode === 'idb';
+  const first = mv.reduce((a, m) => (!a || m.date < a ? m.date : a), '');
+  const fb = fileBackupAt();
+  const row = (k, v) => `<div class="strow"><span>${k}</span><b>${v}</b></div>`;
+  return `<div class="card status-card"><div class="sthead"><span class="stic ${ok ? '' : 'no'}">${svg(ok ? 'check' : 'x', 22, 2.6)}</span><div><h2>${ok ? 'Tus datos están guardados' : 'Hay un problema al guardar'}</h2><p class="sub">${mv.length} ${mv.length === 1 ? 'movimiento' : 'movimientos'}${first ? ' desde el ' + shortDate(first) : ''}</p></div></div>
+    ${row('Último guardado', whenLabel(Store.savedAt))}
+    ${row('Copia automática interna', Store.mode === 'idb' && mv.length ? 'diaria' : 'aún no')}
+    ${row('Respaldo en archivo', fb ? whenLabel(fb) : 'nunca')}
+    ${row('Protegido por iOS', S.ui.persisted === true ? 'sí' : 'sin confirmar')}
+    <div class="strow"><span>Versión ${APP_VERSION}</span><button type="button" class="pill" data-act="check-update">Buscar actualización</button></div>
+    <div class="two"><button type="button" class="btn tonal" data-act="backup-file">${svg('save', 18, 2)}Guardar respaldo</button><button type="button" class="btn plain" data-act="restore-open">${svg('undo', 18, 2)}Restaurar</button></div>
+    <p class="note">Todo vive solo en este iPhone. Si borras la app o cambias de celular, necesitarás el archivo de respaldo: guárdalo en Archivos o iCloud Drive.</p></div>`;
+}
+async function backupFile() {
+  const name = `respaldo-finanzas-${today()}.json`;
+  const text = JSON.stringify({ app: 'mis-finanzas', version: APP_VERSION, exportado: new Date().toISOString(), state: S.state });
+  const file = new File([text], name, { type: 'application/json' });
+  const done = () => { try { localStorage.setItem('finanzas-respaldo', String(Date.now())); } catch (_) {} toast('Respaldo guardado'); renderAll(); };
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); done(); } catch (e) { if (e.name !== 'AbortError') toast('No se pudo compartir el respaldo'); }
+    return;
+  }
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(file); a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+  done();
+}
+// Devuelve un estado válido o null. No confía en nada del archivo.
+function readBackup(raw) {
+  const st = raw && raw.state ? raw.state : raw;
+  const day = (x) => typeof x === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(x);
+  const okMov = (m) => m && Number.isInteger(m.id) && ['expense', 'income', 'saving'].includes(m.type) && day(m.date) && Number.isInteger(m.c) && m.c > 0;
+  const okCat = (c) => c && /^[\w-]+$/.test(c.id) && typeof c.name === 'string' && /^#[0-9a-f]{6}$/i.test(c.color) && Array.isArray(c.subs);
+  if (!st || !Array.isArray(st.movements) || !Array.isArray(st.categories) || !st.categories.length || !st.settings) return null;
+  if (!st.movements.every(okMov) || !st.categories.every(okCat)) return null;
+  const g = st.settings, okB = (l) => Array.isArray(l) && l.length && l.every((b) => b && day(b.from) && Number.isInteger(b.c));
+  if (!Number.isInteger(g.openingBalance) || !day(g.openingDate) || !okB(g.weeklyBudgets) || !okB(g.monthlyBudgets) || !(g.greenMax > 0) || !(g.amberMax > 0)) return null;
+  return migrate(clone(st));
+}
+async function openRestore() {
+  const list = await Store.copies();
+  const lbl = (k) => (/^dia-/.test(k) ? 'Copia del ' + shortDate(k.slice(4)) : k === 'antes-de-v3' ? 'Antes de la versión 3' : k === 'antes-de-restaurar' ? 'Antes de la última restauración' : 'Copia de la versión 1');
+  const inner = list.length ? `<p>Elige una copia automática de este iPhone:</p><select class="sel" id="copykey" aria-label="Copia">${list.map((c) => `<option value="${esc(c.key)}">${lbl(c.key)} (${c.n} mov.)</option>`).join('')}</select><button type="button" class="btn tonal" data-act="restore-copy">Usar esta copia</button><p>O abre un archivo de respaldo:</p>` : '<p>Abre un archivo de respaldo que hayas guardado antes.</p>';
+  openDialog(`<h2>Restaurar datos</h2>${inner}<label class="btn plain">Elegir archivo<input type="file" id="bkfile" accept=".json,application/json,text/plain" data-bind="bkfile"></label><button type="button" class="btn bare" data-act="close-dialog">Cancelar</button>`);
+}
+function confirmRestore(st) {
+  if (!st) { closeDialog(); return toast('Ese archivo no es un respaldo válido. No cambié nada.'); }
+  S.ui.dialog = { kind: 'restore', st };
+  openDialog(`<h2>¿Reemplazar tus datos?</h2><p>La copia tiene <b>${st.movements.length}</b> movimientos. Ahora tienes <b>${S.state.movements.length}</b>. Antes de reemplazar guardo una copia de lo actual.</p><div class="acts"><button type="button" data-act="close-dialog">Cancelar</button><button type="button" class="ok" data-act="confirm-restore">Reemplazar</button></div>`);
+}
+async function applyRestore() {
+  const st = S.ui.dialog.st, prev = S.state;
+  closeDialog();
+  if (Store.mode === 'idb' && !(await Store.putCopy('antes-de-restaurar', prev))) return toast('No pude guardar la copia previa. No cambié nada.');
+  S.state = st; commit();
+  toast('Datos restaurados', 'Deshacer', () => { S.state = prev; commit(); }, 8000);
 }
 
 /* ───────────── hoja: agregar / editar movimiento ───────────── */
@@ -800,29 +924,35 @@ function renderMovSheet() {
   const bAmt = budgetAt(d.budget, d.budget === 'w' ? weekStart(d.date) : monthStart(d.date));
   const list = cats().filter((c) => c.budget === d.group);
   const cat = catById(d.cat);
-  const chips = list.map((c) => `<button type="button" class="cchip ${d.cat === c.id ? 'on' : ''}" data-act="pick-cat" data-cat="${c.id}" style="--cc:${c.color};--cc-b:${hexRgba(c.color, 0.35)};--cc-bg:${hexRgba(c.color, 0.08)};--cc-on:${hexRgba(c.color, 0.18)}"><span aria-hidden="true">${esc(c.emoji)}</span>${esc(c.name)}</button>`).join('');
+  const chips = list.map((c) => `<button type="button" class="tile ${d.cat === c.id ? 'on' : ''}" aria-pressed="${d.cat === c.id}" data-act="pick-cat" data-cat="${c.id}" style="--cc:${c.color};--cc-bg:${hexRgba(c.color, 0.13)};--cc-on:${hexRgba(c.color, 0.3)}"><span aria-hidden="true">${esc(c.emoji)}</span><b>${esc(c.name)}</b></button>`).join('');
   const subs = cat ? `<option value="">Subcategoría</option>` + cat.subs.map((s) => `<option value="${esc(s)}" ${d.sub === s ? 'selected' : ''}>${esc(s)}</option>`).join('') : '<option value="">Subcategoría</option>';
-  const keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '0', 'del'].map((k) => `<button type="button" data-act="key" data-k="${k}" ${k === 'del' ? 'aria-label="Borrar"' : ''}>${k === 'del' ? svg('back') : k}</button>`).join('');
-  const titles = { expense: 'gasto', income: 'ingreso', saving: 'aporte' };
+  const keys = ['1', '2', '3', '4', '5', '6', '7', '8', '9', '.', '0', 'del'].map((k) => `<button type="button" data-act="key" data-k="${k}" ${k === 'del' ? 'aria-label="Borrar"' : ''}>${k === 'del' ? svg('back', 26) : k}</button>`).join('');
   return `
-  <div class="shead"><h2>${d.id ? 'Editar movimiento' : 'Nuevo movimiento'}</h2><button type="button" class="iconbtn" style="border:0;background:var(--bg2);color:var(--muted)" data-act="close-sheet" aria-label="Cerrar">${svg('x', 18, 2.2)}</button></div>
-  <div class="typeseg" role="group" aria-label="Tipo">
-    <button type="button" data-act="mtype" data-v="expense" class="${d.type === 'expense' ? 'on' : ''}">Gasto</button>
+  <div class="shead">${d.id ? `<button type="button" class="iconbtn del" data-act="del-mov" aria-label="Eliminar este movimiento">${svg('trash', 20, 2)}</button>` : ''}
+    <div class="seg wide" role="group" aria-label="Tipo de movimiento">
+    <button type="button" data-act="mtype" data-v="expense" class="${ex ? 'on' : ''}">Gasto</button>
     <button type="button" data-act="mtype" data-v="income" class="${d.type === 'income' ? 'on' : ''}">Ingreso</button>
-    <button type="button" data-act="mtype" data-v="saving" class="${d.type === 'saving' ? 'on' : ''}">Aporte a ahorro</button></div>
-  <div class="amount" aria-label="Monto"><span class="cur">S/</span><span class="val ${d.amt ? '' : 'ph'}">${d.amt || '0.00'}</span><span class="caret"></span></div>
-  ${ex ? `<div class="catsec"><div class="row between"><span class="lbl">Categoría</span>
+    <button type="button" data-act="mtype" data-v="saving" class="${d.type === 'saving' ? 'on' : ''}">Ahorro</button></div>${closeBtn()}</div>
+  <div class="amount ${d.type}" aria-label="Monto"><span class="cur">S/</span><span class="val ${d.amt ? '' : 'ph'}">${typed(d.amt)}</span><span class="caret"></span></div>
+  ${ex ? `<div class="catsec"><div class="row between"><h2>Categoría</h2>
       <div class="seg" role="group" aria-label="Lista de categorías"><button type="button" data-act="mgroup" data-v="w" class="${d.group === 'w' ? 'on' : ''}">Semanal</button><button type="button" data-act="mgroup" data-v="m" class="${d.group === 'm' ? 'on' : ''}">Mensual</button></div></div>
-      <div class="catlist" style="margin-top:8px">${chips}</div></div>` : ''}
-  <div class="metarow">
-    <label class="datebtn">${svg('cal', 16)}<span>${dateLabel(d.date)}</span><input type="date" value="${d.date}" data-bind="mdate" aria-label="Fecha"></label>
-    ${ex ? `<button type="button" class="linkbtn" data-act="mbudget" aria-label="Cambiar presupuesto, ahora ${d.budget === 'w' ? 'semanal' : 'mensual'}, 100% igual a S/ ${fmt(bAmt)}">Cuenta en el ${d.budget === 'w' ? 'semanal' : 'mensual'} · <b>cambiar</b></button>` : ''}</div>
+      <div class="tiles">${chips}</div></div>` : ''}
+  <div class="${ex ? 'two' : ''}">
+    <label class="btn plain datebtn">${svg('cal', 18, 2)}<span>${dateLabel(d.date)}</span><input type="date" value="${d.date}" data-bind="mdate" aria-label="Fecha"></label>
+    ${ex ? `<button type="button" class="btn plain" data-act="mbudget" aria-label="Cuenta en el presupuesto ${d.budget === 'w' ? 'semanal' : 'mensual'} de S/ ${fmt(bAmt)}. Tocar para cambiar">${svg('swap', 18, 2)}Va al ${d.budget === 'w' ? 'semanal' : 'mensual'}</button>` : ''}</div>
   <div class="${ex ? 'two' : ''}">
     ${ex ? `<select class="sel" data-bind="msub" aria-label="Subcategoría" ${cat ? '' : 'disabled'}>${subs}</select>` : ''}
-    <input class="inp" type="text" data-bind="mnote" value="${esc(d.note)}" placeholder="${ex ? 'Nota (opcional)' : 'Descripción (opcional)'}" maxlength="80" aria-label="Nota"></div>
+    <input class="inp" type="text" data-bind="mnote" value="${esc(d.note)}" placeholder="${ex ? 'Nota' : 'Descripción'}" maxlength="80" enterkeyhint="done" autocomplete="off" aria-label="Nota opcional"></div>
   <div class="keys">${keys}</div>
-  ${d.id ? '<button type="button" class="danger" data-act="del-mov">Eliminar este movimiento</button>' : ''}
-  <button type="button" class="save" data-act="save-mov">${d.id ? 'Guardar cambios' : 'Guardar ' + titles[d.type]}</button>`;
+  <button type="button" class="btn primary save ${movReady(d) ? '' : 'idle'}" data-act="save-mov">${d.id ? 'Guardar cambios' : 'Guardar ' + { expense: 'gasto', income: 'ingreso', saving: 'ahorro' }[d.type]}</button>`;
+}
+const movReady = (d) => parseCents(d.amt || '0') > 0 && (d.type !== 'expense' || !!d.cat);
+const typed = (a) => { if (!a) return '0.00'; const [i, f] = a.split('.'); return Number(i || 0).toLocaleString('en-US') + (f === undefined ? '' : '.' + f); };
+// Con cada tecla solo cambia el monto: no se vuelve a dibujar la hoja.
+function paintAmount() {
+  const d = S.ui.sheet.d, v = $('.amount .val');
+  v.textContent = typed(d.amt); v.classList.toggle('ph', !d.amt);
+  $('.save').classList.toggle('idle', !movReady(d));
 }
 
 function pressKey(k) {
@@ -853,7 +983,7 @@ function saveMov() {
   }
   closeSheet();
   commit();
-  toast(d.id ? 'Cambios guardados' : { expense: 'Gasto guardado', income: 'Ingreso guardado', saving: 'Aporte guardado' }[d.type]);
+  toast(d.id ? 'Cambios guardados' : { expense: 'Gasto guardado', income: 'Ingreso guardado', saving: 'Ahorro guardado' }[d.type]);
 }
 
 let undoBuf = null, toastTimer = null;
@@ -877,14 +1007,14 @@ function openCat(id) {
 function renderCatSheet() {
   const d = S.ui.sheet.d;
   const sw = PALETA.map((c) => `<button type="button" class="sw ${d.color === c ? 'on' : ''}" data-act="cat-color" data-c="${c}" style="background:${c}" aria-label="Color ${c}"></button>`).join('');
-  return `<div class="shead"><h2>${d.id ? 'Editar categoría' : 'Nueva categoría'}</h2><button type="button" class="iconbtn" style="border:0;background:var(--bg2);color:var(--muted)" data-act="close-sheet" aria-label="Cerrar">${svg('x', 18, 2.2)}</button></div>
+  return `<div class="shead"><h2>${d.id ? 'Editar categoría' : 'Nueva categoría'}</h2>${closeBtn()}</div>
   <div class="two"><div class="field"><label for="cn">Nombre</label><input id="cn" class="inp" data-bind="cname" value="${esc(d.name)}" maxlength="24"></div>
   <div class="field"><label for="ce">Emoji</label><input id="ce" class="inp" data-bind="cemoji" value="${esc(d.emoji)}" maxlength="4" style="text-align:center"></div></div>
   <div class="field"><span class="lbl">Color</span><div class="swatches">${sw}</div></div>
-  <div class="field"><span class="lbl">Cuenta en el presupuesto</span><div class="typeseg"><button type="button" data-act="cat-budget" data-v="w" class="${d.budget === 'w' ? 'on' : ''}">Semanal</button><button type="button" data-act="cat-budget" data-v="m" class="${d.budget === 'm' ? 'on' : ''}">Mensual</button></div></div>
+  <div class="field"><span class="lbl">Cuenta en el presupuesto</span><div class="seg wide"><button type="button" data-act="cat-budget" data-v="w" class="${d.budget === 'w' ? 'on' : ''}">Semanal</button><button type="button" data-act="cat-budget" data-v="m" class="${d.budget === 'm' ? 'on' : ''}">Mensual</button></div></div>
   <div class="field"><label for="cs">Subcategorías (una por línea)</label><textarea id="cs" class="inp" data-bind="csubs">${esc(d.subs)}</textarea></div>
-  ${d.id ? '<button type="button" class="danger" data-act="cat-del">Eliminar categoría</button>' : ''}
-  <button type="button" class="save" data-act="cat-save">Guardar categoría</button>`;
+  ${d.id ? '<button type="button" class="btn danger" data-act="cat-del">Eliminar categoría</button>' : ''}
+  <button type="button" class="btn primary save" data-act="cat-save">Guardar categoría</button>`;
 }
 function saveCat() {
   const d = S.ui.sheet.d, name = d.name.trim();
@@ -983,7 +1113,14 @@ document.addEventListener('click', (e) => {
     case 'mgroup': u.sheet.d.group = t.dataset.v; showSheet(false); break;
     case 'pick-cat': { const d = u.sheet.d, c = catById(t.dataset.cat); d.cat = c.id; d.budget = c.budget; d.group = c.budget; d.sub = ''; showSheet(false); break; }
     case 'mbudget': u.sheet.d.budget = u.sheet.d.budget === 'w' ? 'm' : 'w'; showSheet(false); break;
-    case 'key': pressKey(t.dataset.k); showSheet(false); break;
+    case 'key': pressKey(t.dataset.k); paintAmount(); break;
+    case 'goto-day': u.tab = 'cal'; u.calMonth = t.dataset.date.slice(0, 7); u.calDay = t.dataset.date; $('#view').scrollTop = 0; renderAll(); break;
+    case 'check-update': checkUpdate(); break;
+    case 'backup-file': backupFile(); break;
+    case 'restore-open': openRestore(); break;
+    case 'restore-copy': Store.get($('#copykey').value).then((st) => confirmRestore(readBackup(st))).catch(() => toast('No pude leer esa copia')); break;
+    case 'confirm-restore': applyRestore(); break;
+    case 'retry': location.reload(); break;
     case 'save-mov': saveMov(); break;
     case 'del-mov': askDeleteMov(); break;
     case 'confirm-del-mov': deleteMov(u.dialog.id); break;
@@ -1007,6 +1144,7 @@ document.addEventListener('change', (e) => {
     case 'hcat': u.hist.cat = t.value; u.hist.sub = ''; renderAll(); break;
     case 'mdate': if (t.value) { u.sheet.d.date = t.value; showSheet(false); } break;
     case 'msub': u.sheet.d.sub = t.value; break;
+    case 'bkfile': { const f = t.files[0]; if (f) f.text().then((x) => { let r = null; try { r = readBackup(JSON.parse(x)); } catch (_) { r = null; } confirmRestore(r); }); break; }
     case 'set-w': { const c = parseCents(t.value); if (c !== null && c > 0) { setBudget('w', c); commit(); } else renderAll(); break; }
     case 'set-m': { const c = parseCents(t.value); if (c !== null && c > 0) { setBudget('m', c); commit(); } else renderAll(); break; }
     case 'set-g': { const n = parseInt(t.value, 10); if (n > 0 && n < s.amberMax) { s.greenMax = n; commit(); } else { toast('El verde debe ser menor que el ámbar'); renderAll(); } break; }
@@ -1026,26 +1164,84 @@ document.addEventListener('input', (e) => {
   else if (b === 'csubs') d.subs = t.value;
 });
 
-document.addEventListener('visibilitychange', () => { if (!document.hidden && S.state) renderAll(); });
+document.addEventListener('visibilitychange', () => { if (!document.hidden && S.state) { renderAll(); Store.dailyCopy(S.state); } });
+
+/* ───────────── gestos ───────────── */
+// iOS solo aplica :active si hay un listener táctil.
+document.addEventListener('touchstart', () => {}, { passive: true });
+// Deslizar hacia abajo desde la parte superior de la hoja la cierra.
+(() => {
+  const sh = $('.sheet'); let y0 = null, dy = 0;
+  sh.addEventListener('touchstart', (e) => { y0 = e.target.closest('.grab,.shead') ? e.touches[0].clientY : null; dy = 0; }, { passive: true });
+  sh.addEventListener('touchmove', (e) => { if (y0 === null) return; dy = Math.max(0, e.touches[0].clientY - y0); sh.style.transform = `translateY(${dy}px)`; }, { passive: true });
+  const end = () => { if (y0 === null) return; y0 = null; sh.style.transform = ''; if (dy > 110) closeSheet(); };
+  sh.addEventListener('touchend', end); sh.addEventListener('touchcancel', end);
+})();
+
+/* ───────────── actualizaciones ───────────── */
+let lastCheck = 0;
+function offerUpdate() {
+  const c = navigator.serviceWorker.controller;
+  if (!c) return;
+  const ch = new MessageChannel();
+  ch.port1.onmessage = (e) => { if (e.data && e.data !== APP_VERSION) toast(`La versión ${e.data} está lista`, 'Abrir', () => location.reload(), 20000); };
+  c.postMessage('version', [ch.port2]);
+}
+async function checkUpdate() {
+  if (!('serviceWorker' in navigator)) return toast('Este navegador no permite actualizar desde aquí');
+  try {
+    const reg = await navigator.serviceWorker.getRegistration();
+    if (!reg) return toast(`Tienes la versión ${APP_VERSION}`);
+    toast('Buscando…');
+    await reg.update();
+    toast(reg.installing || reg.waiting ? 'Descargando la versión nueva…' : `Ya tienes la última versión, ${APP_VERSION}`);
+  } catch (e) { toast('Sin conexión. Prueba de nuevo con internet.'); }
+}
+function startUpdates() {
+  if (!('serviceWorker' in navigator) || location.protocol === 'file:') return;
+  navigator.serviceWorker.addEventListener('controllerchange', offerUpdate);
+  navigator.serviceWorker.register('sw.js').catch(() => {});
+  lastCheck = Date.now();
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden || Date.now() - lastCheck < 3600000) return;
+    lastCheck = Date.now();
+    navigator.serviceWorker.getRegistration().then((r) => r && r.update()).catch(() => {});
+  });
+}
 
 /* ───────────── arranque ───────────── */
 async function init() {
-  let st = await Store.load();
-  if (!st) { st = defaults(); await Store.save(st); }
-  else if (st.v !== SCHEMA || !st.settings || !Array.isArray(st.movements) || !Array.isArray(st.categories)) {
-    // Datos existentes: primero una copia interna intacta, luego se completa lo que falte (nunca se reemplaza).
-    await Store.backupOnce('backup-v' + (st.v || 1), st);
-    st = migrate(st);
+  let st, note = '';
+  try { st = await Store.load(); } catch (e) {
+    // No se pudo leer: no se muestra una app vacía ni se escribe nada encima.
+    $('#view').innerHTML = '<div class="card fail"><h2>No pude abrir tus datos</h2><p class="note">Siguen guardados en tu iPhone y no cambié nada. Cierra la app del todo y ábrela otra vez.</p><button type="button" class="btn primary" data-act="retry">Reintentar</button></div>';
+    startUpdates();
+    return;
+  }
+  if (!st) {
+    const last = (await Store.copies())[0];
+    if (last && last.n) { st = migrate(await Store.get(last.key)); note = `Recuperé ${last.n} movimientos de la copia automática`; }
+    else st = defaults();
     await Store.save(st);
+  } else {
+    // Copia intacta de lo que había antes de la versión 3. Se escribe una vez y no se toca más.
+    if (st.movements && st.movements.length) await Store.backupOnce('antes-de-v3', st);
+    if (st.v !== SCHEMA || !st.settings || !Array.isArray(st.movements) || !Array.isArray(st.categories)) {
+      await Store.backupOnce('backup-v' + (st.v || 1), st);
+      st = migrate(st);
+      await Store.save(st);
+    }
   }
   S.state = st;
   S.ui.ch.month = today().slice(0, 7);
   S.ui.calMonth = today().slice(0, 7);
   S.ui.calDay = today();
   renderAll();
+  if (note) toast(note, null, null, 6000);
+  Store.dailyCopy(st);
   try { if (navigator.storage && navigator.storage.persist) { S.ui.persisted = (await navigator.storage.persisted()) || (await navigator.storage.persist()); } } catch (_) {}
-  if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});
+  startUpdates();
 }
-window.__fd = { S, level, budgetAt, weekStart, addDays, monthEnd, available, parseCents, fmt };
+window.__fd = { S, Store, level, budgetAt, weekStart, addDays, monthEnd, available, parseCents, fmt, buildCsv, readBackup, APP_VERSION };
 init();
 })();

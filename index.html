@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <title>Mis finanzas</title>
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#0A0E14">
+<meta name="theme-color" content="#080C13">
 <meta name="robots" content="noindex, nofollow">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
@@ -13,14 +13,12 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
 <link rel="icon" type="image/png" href="icons/icon-192.png">
-<link rel="stylesheet" href="app.css">
+<link rel="stylesheet" href="app.css?v=3.0">
 </head>
 <body>
 <div id="app">
-  <main id="view" aria-live="polite"></main>
-  <button id="fab" type="button" data-act="add" aria-label="Agregar movimiento" hidden>
-    <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14"></path></svg>
-  </button>
+  <div id="notch" aria-hidden="true"></div>
+  <main id="view"></main>
   <nav id="nav" aria-label="Secciones"></nav>
 </div>
 <div id="sheet" class="overlay" hidden>
@@ -36,6 +34,6 @@
 </div>
 <div id="toast" role="status" aria-live="polite" hidden></div>
 <noscript><p style="padding:24px;color:#E6EDF6;font-family:sans-serif">Esta app necesita JavaScript.</p></noscript>
-<script src="app.js"></script>
+<script src="app.js?v=3.0"></script>
 </body>
 </html>
